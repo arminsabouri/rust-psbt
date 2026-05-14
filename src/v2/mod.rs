@@ -30,6 +30,7 @@ mod extract;
 mod map;
 #[cfg(feature = "miniscript")]
 mod miniscript;
+mod scrub;
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -57,6 +58,7 @@ pub use self::{
         PsbtNotModifiableError, SignError,
     },
     extract::{Extractor, ExtractError, ExtractTxError, ExtractTxFeeRateError},
+    scrub::Scrubber,
     map::{
         // We do not re-export any of the input/output/global error types, use form `input::DecodeError`.
         global::{self, Global},
