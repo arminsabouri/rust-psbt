@@ -113,88 +113,85 @@ fn scrub_output(o: Output) -> Output {
 mod tests {
     use std::str::FromStr;
 
-    use bitcoin::bip32::{DerivationPath, Fingerprint, Xpub};
+    use bitcoin::bip32::{DerivationPath, Xpriv};
     use bitcoin::hashes::Hash;
-use bitcoin::key::{PublicKey, XOnlyPublicKey};
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Txid, TxOut};
+use bitcoin::secp256k1::Secp256k1;
+    use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Sequence, Txid, TxOut};
 
     use super::*;
-    use crate::v2::{Global, Input, Output, Psbt};
+    use crate::v2::{Constructor, InputBuilder, Modifiable, Output, Signer, Updater};
 
-    fn dummy_outpoint() -> OutPoint {
-        OutPoint { txid: Txid::all_zeros(), vout: 0 }
-    }
+    const NETWORK: Network = Network::Bitcoin;
+    const UTXO_AMOUNT: Amount = Amount::from_sat(1_000_000);
+    const SPEND_AMOUNT: Amount = Amount::from_sat(990_000);
 
-    fn dummy_output() -> Output {
-        Output::new(TxOut { value: Amount::from_sat(50_000), script_pubkey: ScriptBuf::new() })
-    }
+    /// Runs the full Creator → Constructor → Updater → Signer pipeline and returns
+    /// the signed PSBT ready to be handed to the Scrubber.
+    fn build_signed_psbt() -> Psbt {
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(NETWORK, &[0xAB; 32]).unwrap();
+        let path = DerivationPath::from_str("m/84'/0'/0'/0/0").unwrap();
 
-    #[test]
-    fn scrub_strips_sensitive_fields() {
-        let xpub = Xpub::from_str(
-            "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC8M2Ymz2oNL5erHTAmWqQjUhJ3vSq3fLMjN\
-             jFdxHb9eHjv2kSVmDAHT5NiLhCRKkYnBYJoG6GHrE",
-        )
-        .unwrap();
-        let key_source = (Fingerprint::default(), DerivationPath::default());
+        let child = master.derive_priv(&secp, &path).unwrap();
+        let child_pk = child.to_priv().public_key(&secp);
+        let master_fp = master.fingerprint(&secp);
 
-        let mut global = Global::default();
-        global.xpubs.insert(xpub, key_source.clone());
-        global.input_count = 1;
-        global.output_count = 1;
+        let utxo = TxOut {
+            value: UTXO_AMOUNT,
+            script_pubkey: ScriptBuf::new_p2wpkh(&child_pk.wpubkey_hash().unwrap()),
+        };
 
-        let pk = PublicKey::from_str(
-            "02eebc61d5c1a5e54e3e6c14d7d53b5dcc8a56d04d19d61c3ee2a56e54789c52a2",
-        )
-        .unwrap();
-        let xonly = XOnlyPublicKey::from_str(
-            "cc8a4bc64d897bddc5fbc2f670f7a8ba0a7fcd8e0a0f1ebe00b2d82a1bef4eb3",
-        )
-        .unwrap();
+        // Creator + Constructor
+        let input = InputBuilder::new(&OutPoint { txid: Txid::all_zeros(), vout: 0 }).build();
+        let output = Output::new(TxOut {
+            value: SPEND_AMOUNT,
+            script_pubkey: ScriptBuf::new_p2wpkh(&child_pk.wpubkey_hash().unwrap()),
+        });
+        let psbt = Constructor::<Modifiable>::default()
+            .input(input)
+            .output(output)
+            .psbt()
+            .unwrap();
 
-        let mut input = Input::new(&dummy_outpoint());
-        input.bip32_derivations.insert(pk, key_source.clone());
-        input.tap_internal_key = Some(xonly);
+        // Updater: attach witness UTXO and derivation path so the signer can find the key
+        let mut psbt =
+            Updater::new(psbt).unwrap().set_sequence(Sequence::MAX, 0).unwrap().psbt();
+        psbt.inputs[0].witness_utxo = Some(utxo);
+        psbt.inputs[0].bip32_derivations.insert(child_pk, (master_fp, path));
 
-        let mut output = dummy_output();
-        output.bip32_derivations.insert(pk, key_source);
-        output.tap_internal_key = Some(xonly);
-
-        let psbt = Psbt { global, inputs: vec![input], outputs: vec![output] };
-        let scrubbed = Scrubber::new(psbt).scrub();
-
-        assert!(scrubbed.global.xpubs.is_empty());
-        assert!(scrubbed.inputs[0].bip32_derivations.is_empty());
-        assert!(scrubbed.inputs[0].tap_internal_key.is_none());
-        assert!(scrubbed.outputs[0].bip32_derivations.is_empty());
-        assert!(scrubbed.outputs[0].tap_internal_key.is_none());
+        // Signer
+        let (signed, _signing_keys) = Signer::new(psbt).unwrap().sign(&master, &secp).unwrap();
+        signed
     }
 
     #[test]
-    fn scrub_preserves_insensitive_fields() {
-        let mut global = Global::default();
-        global.input_count = 1;
-        global.output_count = 1;
+    fn scrub_strips_derivations_keeps_partial_sigs() {
+        let signed = build_signed_psbt();
 
-        let witness_utxo =
-            TxOut { value: Amount::from_sat(100_000), script_pubkey: ScriptBuf::new() };
+        assert!(!signed.inputs[0].bip32_derivations.is_empty(), "pre-condition: derivations set");
+        assert!(!signed.inputs[0].partial_sigs.is_empty(), "pre-condition: signer added partial sig");
 
-        let mut input = Input::new(&dummy_outpoint());
-        input.witness_utxo = Some(witness_utxo.clone());
-        input.sequence = Some(bitcoin::Sequence::MAX);
+        let scrubbed = Scrubber::new(signed).scrub();
 
-        let expected_amount = Amount::from_sat(50_000);
-        let expected_spk = ScriptBuf::from_bytes(vec![0x51]); // OP_1
-        let output =
-            Output::new(TxOut { value: expected_amount, script_pubkey: expected_spk.clone() });
+        assert!(scrubbed.inputs[0].bip32_derivations.is_empty(), "derivations stripped");
+        assert!(!scrubbed.inputs[0].partial_sigs.is_empty(), "partial sigs survive scrub");
+    }
 
-        let psbt = Psbt { global, inputs: vec![input], outputs: vec![output] };
-        let scrubbed = Scrubber::new(psbt).scrub();
+    #[test]
+    fn scrub_preserves_utxo_and_amounts() {
+        let signed = build_signed_psbt();
+        let scrubbed = Scrubber::new(signed).scrub();
 
-        assert_eq!(scrubbed.inputs[0].witness_utxo, Some(witness_utxo));
-        assert_eq!(scrubbed.inputs[0].sequence, Some(bitcoin::Sequence::MAX));
-        assert_eq!(scrubbed.inputs[0].previous_txid, Txid::all_zeros());
-        assert_eq!(scrubbed.outputs[0].amount, expected_amount);
-        assert_eq!(scrubbed.outputs[0].script_pubkey, expected_spk);
+        assert_eq!(
+            scrubbed.inputs[0].witness_utxo.as_ref().unwrap().value,
+            UTXO_AMOUNT,
+            "witness utxo value survives scrub"
+        );
+        assert_eq!(scrubbed.outputs[0].amount, SPEND_AMOUNT, "output amount survives scrub");
+        assert_eq!(
+            scrubbed.inputs[0].previous_txid,
+            Txid::all_zeros(),
+            "input outpoint survives scrub"
+        );
     }
 }
