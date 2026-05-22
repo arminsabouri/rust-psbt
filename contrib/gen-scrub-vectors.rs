@@ -1,8 +1,19 @@
 //! Generator for the Scrubber test vector file (`tests/data/psbt-scrub.json`).
 //!
-//! Emits a JSON array of `{description, input, output}` triples to stdout. The
-//! companion runner in `tests/psbt-scrub.rs` parses the array and drives one
-//! `#[test]` per case through [`psbt_v2::v2::Scrubber`].
+//! Emits a JSON object `{description, version, cases: [...]}` to stdout. Each
+//! case carries its own `version` field that selects which scrubber the
+//! runner exercises:
+//!
+//! - `version: 0` cases serialise as BIP-174 (v0) PSBTs and run through
+//!   [`psbt_v2::v0::Scrubber`].
+//! - `version: 2` cases serialise as BIP-370 (v2) PSBTs and run through
+//!   [`psbt_v2::v2::Scrubber`].
+//!
+//! Cases whose fields originated in BIP-174 (BIP-32 derivations, preimages,
+//! taproot internals, proprietary, unknown, MuSig2) are emitted as v0 PSBTs
+//! so they actually exercise the v0 path. Cases whose fields are v2-only
+//! (BIP-370 global xpubs in the v2 global map, BIP-375 silent payments)
+//! stay as v2 PSBTs.
 //!
 //! Re-run after editing:
 //! ```text
@@ -11,26 +22,29 @@
 //!     > tests/data/psbt-scrub.json
 //! ```
 //!
-//! Each case is constructed by populating a v2 PSBT with the fields under
-//! test, then building the expected post-scrub PSBT by hand. The runner just
-//! parses, scrubs, and compares; the spec lives here.
+//! Each case is constructed by populating a PSBT with the fields under
+//! test, then building the expected post-scrub PSBT by hand. The runner
+//! just parses, scrubs, and compares; the spec lives here.
 
 use std::str::FromStr;
 
 use psbt_v2::bitcoin::{
+    absolute,
     bip32::{IntoDerivationPath, Xpub},
     ecdsa::Signature as EcdsaSignature,
     hashes::{hash160, ripemd160, sha256, sha256d, Hash},
     secp256k1::{self, Keypair, Message, Secp256k1, SecretKey},
     sighash::{EcdsaSighashType, TapSighashType},
     taproot::{
-        LeafVersion, Signature as TaprootSignature, TapLeafHash, TapNodeHash, TapTree, TaprootBuilder,
+        LeafVersion, Signature as TaprootSignature, TapLeafHash, TapNodeHash, TapTree,
+        TaprootBuilder,
     },
-    Amount, CompressedPublicKey, OutPoint, PublicKey, ScriptBuf, TxOut, Txid, Witness,
-    XOnlyPublicKey,
+    transaction, Amount, CompressedPublicKey, OutPoint, PublicKey, ScriptBuf, Sequence,
+    Transaction, TxIn, TxOut, Txid, Witness, XOnlyPublicKey,
 };
+use psbt_v2::v0::bitcoin::raw as v0_raw;
 use psbt_v2::{
-    raw,
+    v0,
     v2::{Constructor, DleqProof, InputBuilder, Modifiable, Output, Psbt},
     PsbtSighashType,
 };
@@ -40,17 +54,20 @@ use serde_json::{json, Value};
 /// Test xpub borrowed from BIP-32 test vector 1.
 const TEST_XPUB: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
 
-fn dummy_txid(byte: u8) -> Txid { Txid::from_byte_array([byte; 32]) }
+fn dummy_txid(byte: u8) -> Txid {
+    Txid::from_byte_array([byte; 32])
+}
 
-fn make_script(byte: u8) -> ScriptBuf { ScriptBuf::from(vec![byte; 4]) }
+fn make_script(byte: u8) -> ScriptBuf {
+    ScriptBuf::from(vec![byte; 4])
+}
 
 fn make_tx_out(sats: u64, byte: u8) -> TxOut {
     TxOut { value: Amount::from_sat(sats), script_pubkey: make_script(byte) }
 }
 
-/// Minimal valid v2 PSBT with one input and one output. Every case starts here
-/// and then mutates the fields it needs to exercise.
-fn base_psbt() -> Psbt {
+/// Minimal valid v2 PSBT with one input and one output.
+fn base_v2_psbt() -> Psbt {
     let input = InputBuilder::new(&OutPoint { txid: dummy_txid(0xab), vout: 0 }).build();
     let output = Output::new(make_tx_out(50_000, 0xab));
     Constructor::<Modifiable>::default()
@@ -60,15 +77,41 @@ fn base_psbt() -> Psbt {
         .expect("base PSBT has a determinable lock time")
 }
 
+/// Minimal valid v0 PSBT with one input and one output.
+fn base_v0_psbt() -> v0::Psbt {
+    let unsigned_tx = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint { txid: dummy_txid(0xab), vout: 0 },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![make_tx_out(50_000, 0xab)],
+    };
+    v0::Psbt::from_unsigned_tx(unsigned_tx).expect("unsigned tx has empty scriptSig and witness")
+}
+
 fn keypair(byte: u8) -> Keypair {
     let secp = Secp256k1::signing_only();
     let sk = SecretKey::from_slice(&[byte; 32]).expect("32-byte secret in range");
     Keypair::from_secret_key(&secp, &sk)
 }
 
-fn pair(description: &str, input: Psbt, output: Psbt) -> Value {
+fn case_psbt_v0(description: &str, input: v0::Psbt, output: v0::Psbt) -> Value {
     json!({
         "description": description,
+        "version": 0,
+        "input": input.serialize_hex(),
+        "output": output.serialize_hex(),
+    })
+}
+
+fn case_psbt_v2(description: &str, input: Psbt, output: Psbt) -> Value {
+    json!({
+        "description": description,
+        "version": 2,
         "input": input.serialize_hex(),
         "output": output.serialize_hex(),
     })
@@ -79,11 +122,53 @@ fn case_bip370_global_xpubs() -> Value {
     let path = "m/0".into_derivation_path().unwrap();
     let fp = xpub.fingerprint();
 
-    let mut input = base_psbt();
-    let output = base_psbt();
+    let mut input = base_v2_psbt();
+    let output = base_v2_psbt();
     input.global.xpubs.insert(xpub, (fp, path));
 
-    pair("BIP-370 global xpubs are stripped", input, output)
+    case_psbt_v2("BIP-370 global xpubs are stripped", input, output)
+}
+
+#[cfg(feature = "silent-payments")]
+fn case_silent_payment_global_fields() -> Value {
+    let secp = Secp256k1::signing_only();
+    let scan_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x46)));
+    let share_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x47)));
+    let _ = &secp;
+
+    let mut input = base_v2_psbt();
+    let output = base_v2_psbt();
+    input.global.sp_ecdh_shares.insert(scan_pk, share_pk);
+    input.global.sp_dleq_proofs.insert(scan_pk, DleqProof([0xee; 64]));
+
+    case_psbt_v2("Silent payment global ECDH shares and DLEQ proofs stripped", input, output)
+}
+
+#[cfg(feature = "silent-payments")]
+fn case_silent_payment_input_fields() -> Value {
+    let scan_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x48)));
+    let share_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x49)));
+
+    let mut input = base_v2_psbt();
+    let output = base_v2_psbt();
+
+    let i = &mut input.inputs[0];
+    i.sp_ecdh_shares.insert(scan_pk, share_pk);
+    i.sp_dleq_proofs.insert(scan_pk, DleqProof([0xff; 64]));
+
+    case_psbt_v2("Silent payment input ECDH shares and DLEQ proofs stripped", input, output)
+}
+
+#[cfg(feature = "silent-payments")]
+fn case_silent_payment_output_fields() -> Value {
+    let mut input = base_v2_psbt();
+    let output = base_v2_psbt();
+
+    let o = &mut input.outputs[0];
+    o.sp_v0_info = Some(vec![0xab; 66]);
+    o.sp_v0_label = Some(0x1234_5678);
+
+    case_psbt_v2("Silent payment output v0 info and label stripped", input, output)
 }
 
 fn case_bip174_input_fields() -> Value {
@@ -101,8 +186,8 @@ fn case_bip174_input_fields() -> Value {
     let path = "m/1".into_derivation_path().unwrap();
     let fp = xpub.fingerprint();
 
-    let mut input = base_psbt();
-    let mut output = base_psbt();
+    let mut input = base_v0_psbt();
+    let mut output = base_v0_psbt();
 
     for psbt in [&mut input, &mut output] {
         let i = &mut psbt.inputs[0];
@@ -118,7 +203,7 @@ fn case_bip174_input_fields() -> Value {
     }
 
     let i = &mut input.inputs[0];
-    i.bip32_derivations.insert(pk, (fp, path));
+    i.bip32_derivation.insert(pk, (fp, path));
 
     let preimage = b"hello world".to_vec();
     i.ripemd160_preimages.insert(ripemd160::Hash::hash(&preimage), preimage.clone());
@@ -126,7 +211,7 @@ fn case_bip174_input_fields() -> Value {
     i.hash160_preimages.insert(hash160::Hash::hash(&preimage), preimage.clone());
     i.hash256_preimages.insert(sha256d::Hash::hash(&preimage), preimage);
 
-    pair(
+    case_psbt_v0(
         "BIP-174 input bip32 derivations and preimages stripped; sigs and scripts preserved",
         input,
         output,
@@ -141,15 +226,31 @@ fn case_bip174_output_fields() -> Value {
     let path = "m/2".into_derivation_path().unwrap();
     let fp = xpub.fingerprint();
 
-    let mut input = base_psbt();
-    let output = base_psbt();
+    let mut input = base_v0_psbt();
+    let output = base_v0_psbt();
 
     let o = &mut input.outputs[0];
     o.redeem_script = Some(make_script(0x44));
     o.witness_script = Some(make_script(0x55));
-    o.bip32_derivations.insert(pk, (fp, path));
+    o.bip32_derivation.insert(pk, (fp, path));
 
-    pair("BIP-174 output redeem/witness scripts and bip32 derivations stripped", input, output)
+    case_psbt_v0(
+        "BIP-174 output redeem/witness scripts and bip32 derivations stripped",
+        input,
+        output,
+    )
+}
+
+fn case_bip174_global_xpubs() -> Value {
+    let xpub = Xpub::from_str(TEST_XPUB).unwrap();
+    let path = "m/0".into_derivation_path().unwrap();
+    let fp = xpub.fingerprint();
+
+    let mut input = base_v0_psbt();
+    let output = base_v0_psbt();
+    input.xpub.insert(xpub, (fp, path));
+
+    case_psbt_v0("BIP-174 global xpubs are stripped", input, output)
 }
 
 fn case_taproot_input_fields() -> Value {
@@ -162,11 +263,8 @@ fn case_taproot_input_fields() -> Value {
 
     let script_a = make_script(0x51);
     let script_b = make_script(0x52);
-    let builder = TaprootBuilder::new()
-        .add_leaf(1, script_a.clone())
-        .unwrap()
-        .add_leaf(1, script_b)
-        .unwrap();
+    let builder =
+        TaprootBuilder::new().add_leaf(1, script_a.clone()).unwrap().add_leaf(1, script_b).unwrap();
     let spend_info = builder.finalize(&secp, xonly).expect("complete taptree");
     let control_block = spend_info
         .control_block(&(script_a.clone(), LeafVersion::TapScript))
@@ -177,8 +275,8 @@ fn case_taproot_input_fields() -> Value {
     let path = "m/3".into_derivation_path().unwrap();
     let fp = xpub.fingerprint();
 
-    let mut input = base_psbt();
-    let mut output = base_psbt();
+    let mut input = base_v0_psbt();
+    let mut output = base_v0_psbt();
 
     for psbt in [&mut input, &mut output] {
         let i = &mut psbt.inputs[0];
@@ -192,7 +290,7 @@ fn case_taproot_input_fields() -> Value {
     i.tap_internal_key = Some(xonly);
     i.tap_merkle_root = Some(TapNodeHash::from_byte_array([0xee; 32]));
 
-    pair(
+    case_psbt_v0(
         "Taproot input internal key, merkle root, and key origins stripped; sigs and scripts preserved",
         input,
         output,
@@ -212,65 +310,23 @@ fn case_taproot_output_fields() -> Value {
     let path = "m/4".into_derivation_path().unwrap();
     let fp = xpub.fingerprint();
 
-    let mut input = base_psbt();
-    let output = base_psbt();
+    let mut input = base_v0_psbt();
+    let output = base_v0_psbt();
 
     let o = &mut input.outputs[0];
     o.tap_internal_key = Some(xonly);
     o.tap_tree = Some(tree);
     o.tap_key_origins.insert(xonly, (vec![leaf_hash], (fp, path)));
 
-    pair("Taproot output internal key, tap tree, and key origins stripped", input, output)
-}
-
-#[cfg(feature = "silent-payments")]
-fn case_silent_payment_global_fields() -> Value {
-    let secp = Secp256k1::signing_only();
-    let scan_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x46)));
-    let share_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x47)));
-    let _ = &secp;
-
-    let mut input = base_psbt();
-    let output = base_psbt();
-    input.global.sp_ecdh_shares.insert(scan_pk, share_pk);
-    input.global.sp_dleq_proofs.insert(scan_pk, DleqProof([0xee; 64]));
-
-    pair("Silent payment global ECDH shares and DLEQ proofs stripped", input, output)
-}
-
-#[cfg(feature = "silent-payments")]
-fn case_silent_payment_input_fields() -> Value {
-    let scan_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x48)));
-    let share_pk = CompressedPublicKey(secp256k1::PublicKey::from_keypair(&keypair(0x49)));
-
-    let mut input = base_psbt();
-    let output = base_psbt();
-
-    let i = &mut input.inputs[0];
-    i.sp_ecdh_shares.insert(scan_pk, share_pk);
-    i.sp_dleq_proofs.insert(scan_pk, DleqProof([0xff; 64]));
-
-    pair("Silent payment input ECDH shares and DLEQ proofs stripped", input, output)
-}
-
-#[cfg(feature = "silent-payments")]
-fn case_silent_payment_output_fields() -> Value {
-    let mut input = base_psbt();
-    let output = base_psbt();
-
-    let o = &mut input.outputs[0];
-    o.sp_v0_info = Some(vec![0xab; 66]);
-    o.sp_v0_label = Some(0x1234_5678);
-
-    pair("Silent payment output v0 info and label stripped", input, output)
+    case_psbt_v0("Taproot output internal key, tap tree, and key origins stripped", input, output)
 }
 
 fn case_musig2_input_fields() -> Value {
-    // BIP-373 defines MuSig2 input field types 0x1a, 0x1b, 0x1c. They are not
-    // natively decoded by this crate, so they live in the `unknowns` map. The
-    // scrubber must strip them along with every other unknown.
-    let mut input = base_psbt();
-    let output = base_psbt();
+    // BIP-373 defines MuSig2 input field types 0x1a, 0x1b, 0x1c. They are
+    // not natively decoded by this crate, so they live in the `unknown`
+    // map. The scrubber must strip them along with every other unknown.
+    let mut input = base_v0_psbt();
+    let output = base_v0_psbt();
 
     let agg_pk = [0x02u8; 33];
     let participant_pk = [0x03u8; 33];
@@ -278,50 +334,41 @@ fn case_musig2_input_fields() -> Value {
     let partial_sig = [0xbbu8; 32];
 
     let i = &mut input.inputs[0];
-    i.unknowns.insert(
-        raw::Key { type_value: 0x1a, key: agg_pk.to_vec() },
-        participant_pk.to_vec(),
-    );
-    i.unknowns
-        .insert(raw::Key { type_value: 0x1b, key: agg_pk.to_vec() }, pub_nonce.to_vec());
-    i.unknowns.insert(
-        raw::Key { type_value: 0x1c, key: agg_pk.to_vec() },
-        partial_sig.to_vec(),
-    );
+    i.unknown
+        .insert(v0_raw::Key { type_value: 0x1a, key: agg_pk.to_vec() }, participant_pk.to_vec());
+    i.unknown.insert(v0_raw::Key { type_value: 0x1b, key: agg_pk.to_vec() }, pub_nonce.to_vec());
+    i.unknown.insert(v0_raw::Key { type_value: 0x1c, key: agg_pk.to_vec() }, partial_sig.to_vec());
 
-    pair("MuSig2 (BIP-373) input fields stripped as unknowns", input, output)
+    case_psbt_v0("MuSig2 (BIP-373) input fields stripped as unknowns", input, output)
 }
 
 fn case_proprietary_fields() -> Value {
-    let mut input = base_psbt();
-    let output = base_psbt();
+    let mut input = base_v0_psbt();
+    let output = base_v0_psbt();
 
-    let prop = raw::ProprietaryKey {
-        prefix: b"TEST".to_vec(),
-        subtype: 1u64,
-        key: b"abc".to_vec(),
-    };
+    let prop =
+        v0_raw::ProprietaryKey { prefix: b"TEST".to_vec(), subtype: 1u64, key: b"abc".to_vec() };
 
-    input.global.proprietaries.insert(prop.clone(), b"global-value".to_vec());
-    input.inputs[0].proprietaries.insert(prop.clone(), b"input-value".to_vec());
-    input.outputs[0].proprietaries.insert(prop, b"output-value".to_vec());
+    input.proprietary.insert(prop.clone(), b"global-value".to_vec());
+    input.inputs[0].proprietary.insert(prop.clone(), b"input-value".to_vec());
+    input.outputs[0].proprietary.insert(prop, b"output-value".to_vec());
 
-    pair("Proprietary fields stripped on global, input, and output maps", input, output)
+    case_psbt_v0("Proprietary fields stripped on global, input, and output maps", input, output)
 }
 
 fn case_unknown_fields() -> Value {
-    let mut input = base_psbt();
-    let output = base_psbt();
+    let mut input = base_v0_psbt();
+    let output = base_v0_psbt();
 
-    let global_key = raw::Key { type_value: 0xf0, key: b"global".to_vec() };
-    let input_key = raw::Key { type_value: 0xf1, key: b"input".to_vec() };
-    let output_key = raw::Key { type_value: 0xf2, key: b"output".to_vec() };
+    let global_key = v0_raw::Key { type_value: 0xf0, key: b"global".to_vec() };
+    let input_key = v0_raw::Key { type_value: 0xf1, key: b"input".to_vec() };
+    let output_key = v0_raw::Key { type_value: 0xf2, key: b"output".to_vec() };
 
-    input.global.unknowns.insert(global_key, b"global-unknown".to_vec());
-    input.inputs[0].unknowns.insert(input_key, b"input-unknown".to_vec());
-    input.outputs[0].unknowns.insert(output_key, b"output-unknown".to_vec());
+    input.unknown.insert(global_key, b"global-unknown".to_vec());
+    input.inputs[0].unknown.insert(input_key, b"input-unknown".to_vec());
+    input.outputs[0].unknown.insert(output_key, b"output-unknown".to_vec());
 
-    pair("Unknown fields stripped on global, input, and output maps", input, output)
+    case_psbt_v0("Unknown fields stripped on global, input, and output maps", input, output)
 }
 
 /// Bumped whenever the shape of the vector file changes (new top-level fields,
@@ -331,10 +378,12 @@ const VECTORS_VERSION: &str = "1.0";
 /// Human-readable description for the file header.
 const VECTORS_DESCRIPTION: &str =
     "PSBT Scrubber test vectors. Each case provides an input PSBT and the \
-     expected PSBT after running it through psbt_v2::v2::Scrubber.";
+     expected PSBT after running it through psbt_v2::v0::Scrubber (version 0 \
+     cases) or psbt_v2::v2::Scrubber (version 2 cases).";
 
-/// Top-level shape of `tests/data/psbt-scrub.json`. Defined as a struct so the
-/// header fields serialise in declaration order rather than alphabetically.
+/// Top-level shape of `tests/data/psbt-scrub.json`. Defined as a struct so
+/// the header fields serialise in declaration order rather than
+/// alphabetically.
 #[derive(Serialize)]
 struct TestFile<'a> {
     description: &'a str,
@@ -344,20 +393,23 @@ struct TestFile<'a> {
 
 fn main() {
     let cases: Vec<Value> = vec![
-        case_bip370_global_xpubs(),
+        // v0 (BIP-174) cases — exercise psbt_v2::v0::Scrubber.
+        case_bip174_global_xpubs(),
         case_bip174_input_fields(),
         case_bip174_output_fields(),
         case_taproot_input_fields(),
         case_taproot_output_fields(),
+        case_musig2_input_fields(),
+        case_proprietary_fields(),
+        case_unknown_fields(),
+        // v2 (BIP-370 / BIP-375) cases — exercise psbt_v2::v2::Scrubber.
+        case_bip370_global_xpubs(),
         #[cfg(feature = "silent-payments")]
         case_silent_payment_global_fields(),
         #[cfg(feature = "silent-payments")]
         case_silent_payment_input_fields(),
         #[cfg(feature = "silent-payments")]
         case_silent_payment_output_fields(),
-        case_musig2_input_fields(),
-        case_proprietary_fields(),
-        case_unknown_fields(),
     ];
 
     let file = TestFile { description: VECTORS_DESCRIPTION, version: VECTORS_VERSION, cases };

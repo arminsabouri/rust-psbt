@@ -1,9 +1,9 @@
 //! Scrubber (Privacy PSBT) test vector executor.
 //!
 //! Data-driven runner that reads `tests/data/psbt-scrub.json` and exercises
-//! the [`psbt_v2::v2::Scrubber`] against every case. Each entry in the file is
-//! a `{description, input, output}` triple of hex-encoded v2 PSBTs: the runner
-//! parses `input`, scrubs it, and asserts equality with `output`.
+//! the appropriate Scrubber against every case. Each entry in the file is a
+//! `{description, version, input, output}` tuple of hex-encoded PSBTs. The
+//! `version` field selects which Scrubber to use
 //!
 //! Regenerate the vectors with:
 //! ```text
@@ -18,7 +18,7 @@ mod util;
 
 use std::sync::OnceLock;
 
-use psbt_v2::v2::Scrubber;
+use psbt_v2::{v0, v2};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +33,7 @@ struct TestFile {
 #[derive(Debug, Deserialize)]
 struct TestCase {
     description: String,
+    version: u8,
     input: String,
     output: String,
 }
@@ -49,11 +50,28 @@ fn vectors() -> &'static [TestCase] {
 #[test]
 fn scrub_matches_expected_output() {
     for (idx, case) in vectors().iter().enumerate() {
-        let input = util::hex_psbt_v2(&case.input).expect("input PSBT must be valid");
-        let expected = util::hex_psbt_v2(&case.output).expect("output PSBT must be valid");
-
-        let scrubbed = Scrubber::new(input).scrub();
-
-        assert_eq!(scrubbed, expected, "scrub mismatch for case {}: {}", idx, case.description);
+        match case.version {
+            0 => {
+                let input = util::hex_psbt_v0(&case.input).expect("input v0 PSBT must parse");
+                let expected = util::hex_psbt_v0(&case.output).expect("output v0 PSBT must parse");
+                let scrubbed = v0::Scrubber::new(input).scrub();
+                assert_eq!(
+                    scrubbed, expected,
+                    "v0 scrub mismatch for case {}: {}",
+                    idx, case.description
+                );
+            }
+            2 => {
+                let input = util::hex_psbt_v2(&case.input).expect("input v2 PSBT must parse");
+                let expected = util::hex_psbt_v2(&case.output).expect("output v2 PSBT must parse");
+                let scrubbed = v2::Scrubber::new(input).scrub();
+                assert_eq!(
+                    scrubbed, expected,
+                    "v2 scrub mismatch for case {}: {}",
+                    idx, case.description
+                );
+            }
+            v => panic!("unsupported PSBT version {} in case {}: {}", v, idx, case.description),
+        }
     }
 }

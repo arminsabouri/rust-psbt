@@ -20,6 +20,8 @@ pub mod bitcoin;
 #[cfg(feature = "miniscript")]
 pub mod miniscript;
 
+mod scrub;
+
 use core::fmt;
 
 use ::bitcoin::ScriptBuf;
@@ -28,7 +30,10 @@ use crate::v0::bitcoin::OutputType;
 
 #[rustfmt::skip]                // Keep public exports separate.
 #[doc(inline)]
-pub use self::bitcoin::{Psbt, Input, Output};
+pub use self::{
+    bitcoin::{Psbt, Input, Output},
+    scrub::Scrubber,
+};
 
 // New stuff not found from `rust-bitcoin` or `rust-miniscript`
 impl Psbt {
