@@ -62,6 +62,11 @@ required-features = ["std"]
 name = "v2-separate-creator-constructor"
 required-features = ["std"]
 
+[[example]]
+name = "gen-scrub-vectors"
+path = "contrib/gen-scrub-vectors.rs"
+required-features = ["std", "base64", "serde", "silent-payments"]
+
 [lints.clippy]
 redundant_clone = "warn"
 use_self = "warn"
