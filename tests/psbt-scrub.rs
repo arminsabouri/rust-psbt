@@ -44,6 +44,7 @@ fn vectors() -> &'static [TestCase] {
         let data: &str = include_str!("data/psbt-scrub.json");
         serde_json::from_str(data).expect("failed to deserialise psbt-scrub.json")
     });
+    assert_eq!(file.version, "1.0");
     &file.cases
 }
 
