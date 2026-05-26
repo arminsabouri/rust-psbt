@@ -253,12 +253,42 @@ fn case_bip174_global_xpubs() -> Value {
     case_psbt_v0("BIP-174 global xpubs are stripped", input, output)
 }
 
-fn case_taproot_input_fields() -> Value {
+fn case_taproot_input_key_spend() -> Value {
     let secp = Secp256k1::new();
     let kp = keypair(0x44);
     let (xonly, _parity) = XOnlyPublicKey::from_keypair(&kp);
 
     let schnorr = secp.sign_schnorr_no_aux_rand(&Message::from_digest([0x77; 32]), &kp);
+    let tap_sig = TaprootSignature { signature: schnorr, sighash_type: TapSighashType::Default };
+
+    let xpub = Xpub::from_str(TEST_XPUB).unwrap();
+    let path = "m/3".into_derivation_path().unwrap();
+    let fp = xpub.fingerprint();
+
+    let mut input_psbt = base_v0_psbt();
+    let mut output_psbt = base_v0_psbt();
+
+    for psbt in [&mut input_psbt, &mut output_psbt] {
+        psbt.inputs[0].tap_key_sig = Some(tap_sig);
+    }
+
+    let i = &mut input_psbt.inputs[0];
+    i.tap_internal_key = Some(xonly);
+    i.tap_key_origins.insert(xonly, (vec![], (fp, path)));
+
+    case_psbt_v0(
+        "Taproot key-path input: internal key and key origins stripped; tap_key_sig preserved",
+        input_psbt,
+        output_psbt,
+    )
+}
+
+fn case_taproot_input_script_spend() -> Value {
+    let secp = Secp256k1::new();
+    let kp = keypair(0x45);
+    let (xonly, _parity) = XOnlyPublicKey::from_keypair(&kp);
+
+    let schnorr = secp.sign_schnorr_no_aux_rand(&Message::from_digest([0x88; 32]), &kp);
     let tap_sig = TaprootSignature { signature: schnorr, sighash_type: TapSighashType::Default };
 
     let script_a = make_script(0x51);
@@ -272,7 +302,7 @@ fn case_taproot_input_fields() -> Value {
     let leaf_hash = TapLeafHash::from_script(&script_a, LeafVersion::TapScript);
 
     let xpub = Xpub::from_str(TEST_XPUB).unwrap();
-    let path = "m/3".into_derivation_path().unwrap();
+    let path = "m/4".into_derivation_path().unwrap();
     let fp = xpub.fingerprint();
 
     let mut input = base_v0_psbt();
@@ -280,25 +310,42 @@ fn case_taproot_input_fields() -> Value {
 
     for psbt in [&mut input, &mut output] {
         let i = &mut psbt.inputs[0];
-        i.tap_key_sig = Some(tap_sig);
         i.tap_script_sigs.insert((xonly, leaf_hash), tap_sig);
         i.tap_scripts.insert(control_block.clone(), (script_a.clone(), LeafVersion::TapScript));
     }
 
     let i = &mut input.inputs[0];
-    i.tap_key_origins.insert(xonly, (vec![leaf_hash], (fp, path)));
     i.tap_internal_key = Some(xonly);
     i.tap_merkle_root = Some(TapNodeHash::from_byte_array([0xee; 32]));
+    i.tap_key_origins.insert(xonly, (vec![leaf_hash], (fp, path)));
 
     case_psbt_v0(
-        "Taproot input internal key, merkle root, and key origins stripped; sigs and scripts preserved",
+        "Taproot script-path input: internal key, merkle root, and key origins stripped; tap_script_sigs and tap_scripts preserved",
         input,
         output,
     )
 }
 
-fn case_taproot_output_fields() -> Value {
-    let kp = keypair(0x45);
+fn case_taproot_output_key_spend() -> Value {
+    let kp = keypair(0x46);
+    let (xonly, _parity) = XOnlyPublicKey::from_keypair(&kp);
+
+    let xpub = Xpub::from_str(TEST_XPUB).unwrap();
+    let path = "m/5".into_derivation_path().unwrap();
+    let fp = xpub.fingerprint();
+
+    let mut input = base_v0_psbt();
+    let output = base_v0_psbt();
+
+    let o = &mut input.outputs[0];
+    o.tap_internal_key = Some(xonly);
+    o.tap_key_origins.insert(xonly, (vec![], (fp, path)));
+
+    case_psbt_v0("Taproot key-path output: internal key and key origins stripped", input, output)
+}
+
+fn case_taproot_output_script_spend() -> Value {
+    let kp = keypair(0x47);
     let (xonly, _parity) = XOnlyPublicKey::from_keypair(&kp);
 
     let script = make_script(0x51);
@@ -307,18 +354,17 @@ fn case_taproot_output_fields() -> Value {
     let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
 
     let xpub = Xpub::from_str(TEST_XPUB).unwrap();
-    let path = "m/4".into_derivation_path().unwrap();
+    let path = "m/6".into_derivation_path().unwrap();
     let fp = xpub.fingerprint();
 
     let mut input = base_v0_psbt();
     let output = base_v0_psbt();
 
     let o = &mut input.outputs[0];
-    o.tap_internal_key = Some(xonly);
     o.tap_tree = Some(tree);
     o.tap_key_origins.insert(xonly, (vec![leaf_hash], (fp, path)));
 
-    case_psbt_v0("Taproot output internal key, tap tree, and key origins stripped", input, output)
+    case_psbt_v0("Taproot script-path output: tap tree and key origins stripped", input, output)
 }
 
 fn case_musig2_input_fields() -> Value {
@@ -397,8 +443,10 @@ fn main() {
         case_bip174_global_xpubs(),
         case_bip174_input_fields(),
         case_bip174_output_fields(),
-        case_taproot_input_fields(),
-        case_taproot_output_fields(),
+        case_taproot_input_key_spend(),
+        case_taproot_input_script_spend(),
+        case_taproot_output_key_spend(),
+        case_taproot_output_script_spend(),
         case_musig2_input_fields(),
         case_proprietary_fields(),
         case_unknown_fields(),
