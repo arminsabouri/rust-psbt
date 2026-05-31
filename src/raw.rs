@@ -39,7 +39,8 @@ pub struct Pair {
 }
 
 impl Pair {
-    pub(crate) fn decode<R: io::Read + ?Sized>(r: &mut R) -> Result<Self, serialize::Error> {
+    /// Decodes a PSBT key-value pair from a reader.
+    pub fn decode<R: io::Read + ?Sized>(r: &mut R) -> Result<Self, serialize::Error> {
         Ok(Self { key: Key::decode(r)?, value: Decodable::consensus_decode(r)? })
     }
 }
